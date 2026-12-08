@@ -100,7 +100,9 @@ ollama pull gemma3:4b
 1. Open VibeScribe Settings, Summary section.
 2. Set OpenAI Base URL: `https://api.openai.com/v1/`
 3. Enter your API key.
-4. Set Model to `gpt-5-mini`.
+4. Set Model to `gpt-6.1-terra`.
+
+If you already use `gpt-5-mini` for summaries and titles, update the model in Summary settings before [OpenAI retires it on December 11, 2026](https://developers.openai.com/api/docs/deprecations#upcoming-deprecations).
 
 _Note: You can use any OpenAI-compatible provider, such as OpenRouter._
 
