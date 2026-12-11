@@ -69,7 +69,6 @@ private enum MockScenario: String {
 }
 
 private enum MockToken: String {
-    case transcriptionError = "[MOCK_TRANSCRIPTION_ERROR]"
     case diarizationError = "[MOCK_DIARIZATION_ERROR]"
     case autoSummaryError = "[MOCK_AUTO_SUMMARY_ERROR]"
     case manualSummaryError = "[MOCK_MANUAL_SUMMARY_ERROR]"
@@ -171,10 +170,11 @@ final class MockPipelineFlowTests: VibeScribeUITestCase {
     }
 
     func testMockFlow_TranscriptionError_ShowsFailureAndBlocksSummary() {
-        launchMockScenario(.transcriptionError)
+        launchMockScenario(.transcriptionError, forcedWhisperProvider: "whisperServer")
 
         performMockRecordingRoundTrip()
-        XCTAssertTrue(waitForToken(MockToken.transcriptionError.rawValue), "Transcription mock error token should be visible")
+        XCTAssertTrue(waitForToken("HTTP 400: Select a supported language"))
+        XCTAssertFalse(waitForToken(#""error":true"#, timeout: 0.5), "Raw response JSON should not be shown")
 
         XCTAssertTrue(waitUntil(timeout: 4) { self.trySwitchDetailTab(to: 1) })
         let summarizeButton = waitFor(MockAID.summarizeButton, timeout: 1.0)

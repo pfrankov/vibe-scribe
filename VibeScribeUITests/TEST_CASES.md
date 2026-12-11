@@ -48,6 +48,13 @@
 - Relaunch budget: 1 app launch in executive demo screenshot mode.
 - Goal: deterministic window capture with leadership-oriented sample data for product/demo assets.
 
+## Whisper-compatible upload contract
+
+- Preconditions: the Whisper provider is selected, streaming is preferred, and the endpoint returns a successful `application/json` transcript instead of SSE.
+- Steps: transcribe a recording once.
+- Expected: a non-empty `text` is saved as final; empty `text` follows the existing no-speech state. Neither response triggers a second upload. Explicit SRT remains unchanged.
+- Coverage: `WhisperHTTPErrorProbe.main` checks the real manager with `URLProtocol`; `testMockFlow_ProviderMatrix_TranscriptionReflectsSelectedProvider` covers the downstream record UI independently of transport.
+
 ## Interactive Coverage (Path-Based)
 
 | Interactive element / control | Covered in flow(s) |
@@ -363,17 +370,16 @@ Elements intentionally out of fast UI automation scope:
 - Expected result:
 1. Diarization failure is isolated; core transcript/summary workflow remains usable.
 
-### VS-MOCK-005 — Transcription Error Stops Auto-Pipeline
+### VS-MOCK-005 — Structured Transcription Error Stops Auto-Pipeline
 - Method: `testMockFlow_TranscriptionError_ShowsFailureAndBlocksSummary`
 - Preconditions:
-1. Mock scenario returns transcription error token.
+1. WhisperServer is selected and the mock returns HTTP 400 with a structured error body.
 - Steps:
-1. Complete recording and wait for pipeline result.
-2. Verify transcription error is shown.
-3. Verify transcription remains empty.
-4. Verify summarize action stays disabled due missing transcription.
+1. Complete recording and wait for the pipeline result.
+2. Verify the HTTP status and actionable reason are shown, not the raw JSON.
+3. Verify summarize stays disabled because no transcription was saved.
 - Expected result:
-1. Transcription failure is visible and prevents invalid summary generation.
+1. A rejected request shows the server's reason and prevents invalid summary generation.
 
 ### VS-MOCK-006 — Empty Transcription Result Handling
 - Method: `testMockFlow_EmptyTranscription_ShowsEmptyStateAndAllowsRetry`

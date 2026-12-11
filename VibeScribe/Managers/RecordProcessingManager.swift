@@ -481,19 +481,10 @@ final class RecordProcessingManager: ObservableObject {
                     },
                     receiveValue: { [weak self] update in
                         guard let self else { return }
+                        update.apply(to: &accumulatedText)
                         let cleanText = update.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !cleanText.isEmpty else { return }
-                        
-                        self.updateStreamingState(for: job.recordID, with: cleanText)
-                        
-                        if update.isPartial {
-                            if accumulatedText.isEmpty {
-                                accumulatedText = cleanText
-                            } else {
-                                accumulatedText += " \(cleanText)"
-                            }
-                        } else {
-                            accumulatedText = cleanText
+                        if !cleanText.isEmpty {
+                            self.updateStreamingState(for: job.recordID, with: cleanText)
                         }
                     }
                 )

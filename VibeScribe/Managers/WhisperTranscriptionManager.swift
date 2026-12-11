@@ -26,6 +26,52 @@ enum TranscriptionError: LocalizedError {
 }
 
 extension TranscriptionError {
+    static let httpErrorBodyLimit = 8 * 1024
+
+    /// Read recognized error envelopes; do not show entire proxy pages or raw JSON.
+    static func httpFailure(status: Int, body: Data) -> Self {
+        let statusMessage = "HTTP \(status)"
+        guard body.count <= httpErrorBodyLimit,
+              let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+            return .serverError(statusMessage)
+        }
+
+        guard let message = normalizedDetail(errorDetail(in: json)) else { return .serverError(statusMessage) }
+        return .serverError("\(statusMessage): \(message)")
+    }
+
+    fileprivate static func sseFailure(event: String?, payload: String) -> Self? {
+        let body = Data(payload.utf8)
+        let json = body.count <= httpErrorBodyLimit
+            ? (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] : nil
+        let fallback = body.count <= httpErrorBodyLimit && !payload.hasPrefix("{") ? payload : nil
+        return streamedResponseFailure(json, event: event, fallback: fallback)
+    }
+
+    fileprivate static func streamedResponseFailure(
+        _ json: [String: Any]?, event: String? = nil, fallback: String? = nil
+    ) -> Self? {
+        let error = json?["error"]
+        let isNamedError = (json?["type"] as? String ?? event) == "error"
+        guard isNamedError || error is String || error is [String: Any] || error as? Bool == true else {
+            return nil
+        }
+        let detail = json.flatMap { errorDetail(in: $0) } ?? json?["message"] as? String ?? fallback
+        return .streamingError(normalizedDetail(detail) ?? "Transcription failed")
+    }
+
+    private static func errorDetail(in json: [String: Any]) -> String? {
+        (json["error"] as? [String: Any])?["message"] as? String
+            ?? json["error"] as? String
+            ?? json["reason"] as? String
+    }
+
+    private static func normalizedDetail(_ detail: String?) -> String? {
+        guard let detail else { return nil }
+        let message = detail.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        return message.isEmpty ? nil : String(message.prefix(512))
+    }
+
     var errorDescription: String? {
         switch self {
         case .invalidAudioFile:
@@ -63,11 +109,25 @@ struct TranscriptionUpdate: Sendable {
     let isPartial: Bool
     let text: String
     let timestamp: Date
-    
-    init(isPartial: Bool, text: String) {
+    let appendsVerbatim: Bool
+
+    init(isPartial: Bool, text: String, appendsVerbatim: Bool = false) {
         self.isPartial = isPartial
         self.text = text
         self.timestamp = Date()
+        self.appendsVerbatim = appendsVerbatim
+    }
+
+    func apply(to transcript: inout String) {
+        if appendsVerbatim {
+            transcript += text
+        } else if !isPartial {
+            transcript = text
+        } else {
+            let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { return }
+            transcript += (transcript.isEmpty ? "" : " ") + clean
+        }
     }
 }
 
@@ -80,15 +140,23 @@ final class WhisperTranscriptionManager: NSObject {
     private var urlSession: URLSession!
 
     // Server SSE capability cache
-    private var serverSSECache: [String: Bool] = [:]
+    private struct SSECacheKey: Hashable {
+        let baseURL: String
+        let model: String
+    }
+    private var serverSSECache: [SSECacheKey: Bool] = [:]
     private let serverCacheQueue = DispatchQueue(label: "vibescribe.whisper.sse.cache", attributes: .concurrent)
 
     // Streaming task contexts keyed by task identifier
     private struct StreamingContext {
         var subject: PassthroughSubject<TranscriptionUpdate, TranscriptionError>?
         var completion: ((Result<String, TranscriptionError>) -> Void)?
-        var buffer: String = ""
+        var buffer = Data()
+        var eventLines: [String] = []
         var accumulated: String = ""
+        var usesTypedEvents = false
+        var sawTypedDone = false
+        var httpErrorBody = Data()
         var retry: RetryInfo?
     }
     private struct RetryInfo {
@@ -102,9 +170,12 @@ final class WhisperTranscriptionManager: NSObject {
     private var contexts: [Int: StreamingContext] = [:]
     private let contextsQueue = DispatchQueue(label: "vibescribe.whisper.contexts")
 
-    override init() {
+    override convenience init() {
+        self.init(configuration: .default)
+    }
+
+    init(configuration config: URLSessionConfiguration) {
         super.init()
-        let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 0
         config.timeoutIntervalForResource = 0
         urlSession = URLSession(configuration: config, delegate: self, delegateQueue: nil)
@@ -130,29 +201,22 @@ final class WhisperTranscriptionManager: NSObject {
         }
 
         let serverKey = settings.resolvedWhisperBaseURL
-        if let supportsSSE = getSSESupport(for: serverKey), supportsSSE == false {
-            Logger.info("Server \(serverKey) known to not support SSE; using regular mode", category: .transcription)
-            return transcribeRegular(audioURL: audioURL,
-                                     baseURL: settings.resolvedWhisperBaseURL,
-                                     apiKey: settings.resolvedWhisperAPIKey,
-                                     model: settings.whisperModel.isEmpty ? "whisper-1" : settings.whisperModel,
+        let apiKey = settings.resolvedWhisperAPIKey
+        let model = settings.whisperModel.isEmpty ? "whisper-1" : settings.whisperModel
+        let cacheKey = SSECacheKey(baseURL: serverKey, model: model)
+        if getSSESupport(for: cacheKey) == false {
+            return transcribeRegular(audioURL: audioURL, baseURL: serverKey, apiKey: apiKey, model: model,
                                      responseFormat: "srt")
         }
 
         Logger.info("Attempting SSE streaming for \(audioURL.lastPathComponent)", category: .transcription)
-        return transcribeStreaming(audioURL: audioURL,
-                                   baseURL: settings.resolvedWhisperBaseURL,
-                                   apiKey: settings.resolvedWhisperAPIKey,
-                                   model: settings.whisperModel.isEmpty ? "whisper-1" : settings.whisperModel)
+        return transcribeStreaming(audioURL: audioURL, baseURL: serverKey, apiKey: apiKey, model: model)
         .catch { [weak self] error -> AnyPublisher<String, TranscriptionError> in
             guard let self else { return Fail(error: error).eraseToAnyPublisher() }
             if case .streamingNotSupported = error {
-                self.setSSESupport(false, for: serverKey)
+                self.setSSESupport(false, for: cacheKey)
                 Logger.warning("SSE not supported; falling back to regular", category: .transcription)
-                return self.transcribeRegular(audioURL: audioURL,
-                                              baseURL: settings.resolvedWhisperBaseURL,
-                                              apiKey: settings.resolvedWhisperAPIKey,
-                                              model: settings.whisperModel.isEmpty ? "whisper-1" : settings.whisperModel,
+                return self.transcribeRegular(audioURL: audioURL, baseURL: serverKey, apiKey: apiKey, model: model,
                                               responseFormat: "srt")
             }
             return Fail(error: error).eraseToAnyPublisher()
@@ -220,8 +284,7 @@ final class WhisperTranscriptionManager: NSObject {
                         throw TranscriptionError.invalidResponse
                     }
                     guard 200..<300 ~= http.statusCode else {
-                        let message = String(data: output.data, encoding: .utf8) ?? "Status code: \(http.statusCode)"
-                        throw TranscriptionError.serverError(message)
+                        throw TranscriptionError.httpFailure(status: http.statusCode, body: output.data)
                     }
                     return output.data
                 }
@@ -269,7 +332,7 @@ final class WhisperTranscriptionManager: NSObject {
                         fields: [
                             "stream": "true",
                             "model": model,
-                            "response_format": "text"
+                            "response_format": "json"
                         ],
                         fileParam: "file",
                         fileURL: audioURL,
@@ -282,7 +345,7 @@ final class WhisperTranscriptionManager: NSObject {
                     self.contextsQueue.sync {
                         self.contexts[id] = StreamingContext(subject: nil, completion: { result in
                             promise(result)
-                        }, buffer: "", accumulated: "", retry: nil)
+                        }, retry: nil)
                     }
                     task.resume()
                     Logger.info("SSE streaming started (taskId=\(id))", category: .transcription)
@@ -372,10 +435,84 @@ final class WhisperTranscriptionManager: NSObject {
         return nil
     }
 
-    private func getSSESupport(for server: String) -> Bool? {
+    private func consumeSSE(_ data: Data, finish: Bool = false, in ctx: inout StreamingContext) -> TranscriptionError? {
+        ctx.buffer.append(data)
+        let lines = ctx.buffer.split(separator: UInt8(0x0A), omittingEmptySubsequences: false)
+        ctx.buffer = finish ? Data() : Data(lines.last ?? Data())
+        let completeLines = finish ? lines[...] : lines.dropLast()
+        for bytes in completeLines {
+            if bytes.isEmpty || (bytes.count == 1 && bytes.first == 0x0D) {
+                if let failure = consumeEvent(in: &ctx) { return failure }
+            } else {
+                let content = bytes.last == 0x0D ? bytes.dropLast() : bytes[...]
+                if let line = String(data: Data(content), encoding: .utf8) { ctx.eventLines.append(line) }
+            }
+        }
+        return finish ? consumeEvent(in: &ctx) : nil
+    }
+
+    private func consumeEvent(in ctx: inout StreamingContext) -> TranscriptionError? {
+        defer { ctx.eventLines.removeAll(keepingCapacity: true) }
+        let event = ctx.eventLines.last(where: { $0.hasPrefix("event:") })
+            .map { $0.dropFirst(6).trimmingCharacters(in: .whitespaces) }
+        let payloads = ctx.eventLines.filter { $0.hasPrefix("data:") }
+            .map { $0.dropFirst(5).trimmingCharacters(in: .whitespaces) }
+        let payload = payloads.joined(separator: "\n")
+        if let failure = TranscriptionError.sseFailure(event: event, payload: payload) { return failure }
+
+        let json = (try? JSONSerialization.jsonObject(with: Data(payload.utf8))) as? [String: Any]
+        let type = json?["type"] as? String ?? event
+        if let type, type.hasPrefix("transcript.") {
+            if !ctx.usesTypedEvents {
+                ctx.usesTypedEvents = true
+                if !ctx.accumulated.isEmpty {
+                    ctx.accumulated = ""
+                    ctx.subject?.send(TranscriptionUpdate(isPartial: false, text: ""))
+                }
+            }
+            guard !ctx.sawTypedDone else { return nil }
+
+            switch type {
+            case "transcript.text.delta":
+                guard let delta = json?["delta"] as? String else {
+                    return .streamingError("Invalid transcript.text.delta event")
+                }
+                let update = TranscriptionUpdate(isPartial: true, text: delta, appendsVerbatim: true)
+                update.apply(to: &ctx.accumulated)
+                ctx.subject?.send(update)
+            case "transcript.text.done":
+                guard let text = json?["text"] as? String else {
+                    return .streamingError("Invalid transcript.text.done event")
+                }
+                ctx.sawTypedDone = true
+                ctx.accumulated = text
+            default:
+                // Speaker segments describe already-emitted text, not additional transcript.
+                break
+            }
+            return nil
+        }
+
+        // Do not mix untyped legacy chunks into an OpenAI transcript.
+        guard !ctx.usesTypedEvents else { return nil }
+        for payload in payloads {
+            if payloads.count > 1, let failure = TranscriptionError.sseFailure(event: nil, payload: payload) {
+                return failure
+            }
+            if let update = parseEvent(payload) {
+                ctx.subject?.send(update)
+                if !update.text.isEmpty {
+                    ctx.accumulated += (ctx.accumulated.isEmpty ? "" : " ") + update.text
+                }
+            }
+        }
+        return nil
+    }
+
+    private func getSSESupport(for server: SSECacheKey) -> Bool? {
         serverCacheQueue.sync { serverSSECache[server] }
     }
-    private func setSSESupport(_ supports: Bool, for server: String) {
+    private func setSSESupport(_ supports: Bool, for server: SSECacheKey) {
         serverCacheQueue.async(flags: .barrier) { self.serverSSECache[server] = supports }
     }
 
@@ -400,7 +537,7 @@ final class WhisperTranscriptionManager: NSObject {
                 fields: [
                     "stream": "true",
                     "model": model,
-                    "response_format": "text"
+                    "response_format": "json"
                 ],
                 fileParam: "file",
                 fileURL: audioURL,
@@ -411,7 +548,7 @@ final class WhisperTranscriptionManager: NSObject {
             let task = urlSession.dataTask(with: request)
             let id = task.taskIdentifier
             contextsQueue.sync {
-                contexts[id] = StreamingContext(subject: subject, completion: completion, buffer: "", accumulated: "", retry: retry)
+                contexts[id] = StreamingContext(subject: subject, completion: completion, retry: retry)
             }
             task.resume()
             Logger.info("SSE streaming started (taskId=\(id))", category: .transcription)
@@ -426,29 +563,25 @@ final class WhisperTranscriptionManager: NSObject {
 extension WhisperTranscriptionManager: URLSessionDataDelegate {
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         let id = dataTask.taskIdentifier
-        guard let chunk = String(data: data, encoding: .utf8) else { return }
-
         contextsQueue.sync {
-            var ctx = contexts[id] ?? StreamingContext()
-            ctx.buffer += chunk
-
-            // Split events by blank line
-            let blocks = ctx.buffer.components(separatedBy: "\n\n")
-            // Keep last as remainder
-            ctx.buffer = blocks.last ?? ""
-            let completeBlocks = blocks.dropLast()
-
-            for block in completeBlocks {
-                for line in block.components(separatedBy: "\n") {
-                    guard line.hasPrefix("data:") else { continue }
-                    let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
-                    if let update = parseEvent(payload) {
-                        if let subject = ctx.subject { subject.send(update) }
-                        if !update.text.isEmpty {
-                            ctx.accumulated += (ctx.accumulated.isEmpty ? "" : " ") + update.text
-                        }
-                    }
-                }
+            guard var ctx = contexts[id] else { return }
+            if let http = dataTask.response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                let remaining = TranscriptionError.httpErrorBodyLimit + 1 - ctx.httpErrorBody.count
+                if remaining > 0 { ctx.httpErrorBody.append(contentsOf: data.prefix(remaining)) }
+                contexts[id] = ctx
+                return
+            }
+            if (dataTask.response as? HTTPURLResponse)?.mimeType?.lowercased() == "application/json" {
+                ctx.buffer.append(data)
+                contexts[id] = ctx
+                return
+            }
+            if let failure = consumeSSE(data, in: &ctx) {
+                contexts[id] = nil
+                ctx.subject?.send(completion: .failure(failure))
+                ctx.completion?(.failure(failure))
+                dataTask.cancel()
+                return
             }
 
             contexts[id] = ctx
@@ -461,10 +594,19 @@ extension WhisperTranscriptionManager: URLSessionDataDelegate {
         contextsQueue.sync {
             guard var ctx = contexts[id] else { return }
 
+            let http = task.response as? HTTPURLResponse
+            if let http, !(200..<300).contains(http.statusCode) {
+                contexts[id] = nil
+                let failure = TranscriptionError.httpFailure(status: http.statusCode, body: ctx.httpErrorBody)
+                ctx.subject?.send(completion: .failure(failure))
+                ctx.completion?(.failure(failure))
+                return
+            }
+
             if let error = error {
                 Logger.warning("SSE task \(id) error: \(error.localizedDescription)", category: .transcription)
 
-                if var retry = ctx.retry, retry.currentRetry < retry.maxRetries {
+                if !ctx.usesTypedEvents, var retry = ctx.retry, retry.currentRetry < retry.maxRetries {
                     retry.currentRetry += 1
                     contexts[id] = nil // Cleanup this attempt
                     Task { [retry, ctx] in
@@ -488,29 +630,45 @@ extension WhisperTranscriptionManager: URLSessionDataDelegate {
                     completion(.failure(.streamingError(error.localizedDescription)))
                 }
             } else {
-                // Flush remaining buffer lines
-                for line in ctx.buffer.components(separatedBy: "\n") where line.hasPrefix("data:") {
-                    let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
-                    if let update = parseEvent(payload) {
-                        if let subject = ctx.subject { subject.send(update) }
-                        if !update.text.isEmpty {
-                            ctx.accumulated += (ctx.accumulated.isEmpty ? "" : " ") + update.text
-                        }
+                // Some models (including whisper-1) ignore stream=true and return the final JSON.
+                if http?.mimeType?.lowercased() == "application/json" {
+                    contexts[id] = nil
+                    let json = (try? JSONSerialization.jsonObject(with: ctx.buffer)) as? [String: Any]
+                    if let failure = TranscriptionError.streamedResponseFailure(json) {
+                        ctx.subject?.send(completion: .failure(failure))
+                        ctx.completion?(.failure(failure))
+                    } else if let text = json?["text"] as? String {
+                        ctx.subject?.send(TranscriptionUpdate(isPartial: false, text: text))
+                        ctx.subject?.send(completion: .finished)
+                        ctx.completion?(.success(text))
+                    } else {
+                        ctx.subject?.send(completion: .failure(.invalidResponse))
+                        ctx.completion?(.failure(.invalidResponse))
                     }
+                    return
+                }
+                if let failure = consumeSSE(Data(), finish: true, in: &ctx) {
+                    contexts[id] = nil
+                    ctx.subject?.send(completion: .failure(failure))
+                    ctx.completion?(.failure(failure))
+                    return
                 }
 
-                if let subject = ctx.subject {
-                    if !ctx.accumulated.isEmpty {
-                        subject.send(TranscriptionUpdate(isPartial: false, text: ctx.accumulated))
+                if ctx.usesTypedEvents && !ctx.sawTypedDone {
+                    let failure = TranscriptionError.streamingError("Stream ended before transcript.text.done")
+                    ctx.subject?.send(completion: .failure(failure))
+                    ctx.completion?(.failure(failure))
+                } else if http == nil || (!ctx.usesTypedEvents && ctx.accumulated.isEmpty &&
+                                           http?.mimeType?.lowercased() != "text/event-stream") {
+                    let failure: TranscriptionError = http == nil ? .invalidResponse : .streamingNotSupported
+                    ctx.subject?.send(completion: .failure(failure))
+                    ctx.completion?(.failure(failure))
+                } else {
+                    if ctx.sawTypedDone || !ctx.accumulated.isEmpty {
+                        ctx.subject?.send(TranscriptionUpdate(isPartial: false, text: ctx.accumulated))
                     }
-                    subject.send(completion: .finished)
-                }
-                if let completion = ctx.completion {
-                    if !ctx.accumulated.isEmpty {
-                        completion(.success(ctx.accumulated))
-                    } else {
-                        completion(.failure(.streamingNotSupported))
-                    }
+                    ctx.subject?.send(completion: .finished)
+                    ctx.completion?(.success(ctx.accumulated))
                 }
             }
 

@@ -36,6 +36,7 @@ enum UITestMockPipeline {
     enum Outcome: Equatable {
         case success(String)
         case failure(String)
+        case httpFailure(status: Int, body: String)
     }
 
     struct Config: Equatable {
@@ -183,6 +184,8 @@ enum UITestMockPipeline {
             return text
         case .failure(let token):
             throw MockPipelineError.transcriptionFailed(token)
+        case .httpFailure(let status, let body):
+            throw TranscriptionError.httpFailure(status: status, body: Data(body.utf8))
         }
     }
 
@@ -205,6 +208,8 @@ enum UITestMockPipeline {
             return template
         case .failure(let token):
             throw MockPipelineError.summaryFailed(token)
+        case .httpFailure(let status, let body):
+            throw TranscriptionError.httpFailure(status: status, body: Data(body.utf8))
         }
     }
 
@@ -409,7 +414,7 @@ enum UITestMockPipeline {
 
         case .transcriptionError:
             return baseConfig(
-                transcription: .failure("[MOCK_TRANSCRIPTION_ERROR]"),
+                transcription: .httpFailure(status: 400, body: #"{"error":true,"reason":"Select a supported language"}"#),
                 diarization: .none,
                 summaryLabel: "Transcription Error"
             )
