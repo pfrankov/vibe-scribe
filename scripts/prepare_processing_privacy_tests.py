@@ -68,7 +68,7 @@ def main():
     summary_helpers = section(manager, "    private func generateSummary(for text: String, job: ProcessingJob)", "    // MARK: - Helpers")
     summary_helpers = replace_once(summary_helpers, "URLSession.shared.data(for: request)", "CaptureSession.data(for: request)")
     multipart = section(whisper, "    private func buildMultipartRequest(", "    // MARK: SRT text extraction")
-    route = section(manager, "            let transcriptionText: String", "            let trimmed = transcriptionText.trimmingCharacters", end_count=2)
+    route = section(manager, "            let transcriptionText: String\n            if job.settings.usesDefaultProvider {", "            let trimmed = transcriptionText.trimmingCharacters", end_count=2)
     preflight = section(manager, "        let fallbackBaseURL = job.settings.resolvedWhisperBaseURL.trimmingCharacters", "        var didResume = false")
 
     # Keep actual non-streaming provider/model resolution and all request fields.

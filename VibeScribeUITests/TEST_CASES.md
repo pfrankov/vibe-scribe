@@ -1,6 +1,6 @@
 # VibeScribe UI Test Cases
 
-> **39 automated UI tests** across 10 test classes.
+> **40 automated UI tests** across 10 test classes.
 > Platform: macOS (XCUITest).
 > Modes: seeded library (`--uitesting`) + empty onboarding + mock end-to-end pipeline (`--uitesting --empty-state` + mock env).
 >
@@ -8,7 +8,7 @@
 > If it diverges from UI test sources or attached `AccessibilityID` controls, fix both in the same commit.
 >
 > **Sync rule**: every `func test*` in `VibeScribeUITests/*.swift` must have a case below.
-> Check before commit: `grep -Rho 'func test[A-Za-z0-9_]*' VibeScribeUITests/*.swift | wc -l` must equal **39**.
+> Check before commit: `grep -Rho 'func test[A-Za-z0-9_]*' VibeScribeUITests/*.swift | wc -l` must equal **40**.
 > Validation command: `./scripts/validate_ui_test_cases.sh`.
 
 ## Test Class Matrix
@@ -24,7 +24,7 @@
 | `StateTransitionTests` | Per-test launch | Seeded data (destructive) | 1 |
 | `SummaryConfigurationTests` | Per-test launch | In-memory settings + isolated mock services | 2 |
 | `ChunkSizeValidationTests` | Per-test launch | In-memory settings + mock summary | 3 |
-| `MockPipelineFlowTests` | Per-test launch | First-run empty state + mocked recording/transcription/summary/diarization | 18 |
+| `MockPipelineFlowTests` | Per-test launch | First-run empty state + mocked recording/transcription/summary/diarization | 19 |
 
 ## Optimized Run Profiles (Coverage per Launch)
 
@@ -67,7 +67,8 @@
 | `transcriptionEditor`, `summaryEditor` | `VS-MOCK-001`, `VS-MOCK-007`, `VS-MOCK-009`, `VS-MOCK-011`, `VS-MOCK-012` |
 | `transcriptionModelPicker`, `summaryModelPicker` | `VS-POP-007`, `VS-MOCK-001`, `VS-MOCK-007` |
 | `recordingTimer`, `recordingStopButton`, `recordingResumeButton`, `recordingSaveButton`, `recordingCloseButton` | `VS-MOCK-001`, `VS-MOCK-002`, `VS-MOCK-005` |
-| `processingProgress` | `VS-MOCK-001`, `VS-MOCK-004`, `VS-MOCK-008` |
+| `processingProgress` | `VS-MOCK-001`, `VS-MOCK-004`, `VS-MOCK-008`, `VS-MOCK-020` |
+| `streamingPreviewText` | `VS-MOCK-020` |
 | `speakersSection`, `speakerTimeline`, `speakerTimelineSegment_*`, `speakerManageButton`, `speakerMergeSheet`, `speakerMergeCloseButton`, `speakerMergeTargetSelector`, `speakerMergePreview`, `speakerMergeConfirmButton`, `speakerMergeCandidate_*`, `speakerRenameField_*` | `VS-MOCK-002`, `VS-MOCK-003`, `VS-MOCK-009`, `VS-MOCK-012`, `VS-MOCK-016`, `VS-MOCK-019` |
 | `tagsSection` + clickable tag chips + `clearFilterButton` | `VS-POP-004` |
 | `moreActionsMenu` + menu actions (`Rename`, `Download audio`, `Delete`) | `VS-POP-005`, `VS-DEL-001`, `VS-STATE-001`, `VS-MOCK-001` |
@@ -304,7 +305,7 @@ Elements intentionally out of fast UI automation scope:
 - Expected result:
 1. App correctly transitions from populated workflow to empty onboarding workflow.
 
-## 8. MockPipelineFlowTests — 18 cases
+## 8. MockPipelineFlowTests — 19 cases
 
 ### VS-MOCK-001 — First-Run Full Flow, Playback/Scrub, Manual Re-Summary
 - Method: `testMockFlow_NoSpeakers_EndToEndFromFirstLaunchToManualSummaryEdit`
@@ -652,3 +653,9 @@ Native request-boundary regressions additionally exercise the actual provider-se
 - Preconditions: a temporary Git repository contains copies of the app plist, Xcode project and version-bump helper; it has no remotes.
 - Steps: bump patch versions with a build-setting token, select an explicit build, migrate a legacy numeric plist build, and try invalid build inputs or a token with no numeric project build setting. Never request tagging or pushing.
 - Expected result: automatic bumps increment the effective build, explicit builds update project settings, and the plist retains the build-setting substitution. Invalid input fails before changing files. This is developer tooling only and has no app UI change.
+
+### VS-MOCK-020 — Typed Streaming Preview Keeps Split Words Together
+- Method: `testMockFlow_TypedPreviewJoinsSplitWordBeforeFinal`
+- Preconditions: Launch in the isolated mock pipeline with the bundled audio fixture and a gated typed stream.
+- Steps: Save a mock recording. Observe the first delta. Advance the fixture, observe the second delta before the final event, then release the final event.
+- Expected result: The preview changes from `Walk` to `Walker, hi` without a separate fragment or inserted space. The final transcription replaces the preview with the authoritative text.

@@ -234,6 +234,7 @@ struct ProcessingProgressView: View {
                                 Color(NSColor.labelColor).opacity(0.6)
                             )
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .accessibilityIdentifier(AccessibilityID.streamingPreviewText)
                             .id(index) // Use stable index as ID
                             .transition(.opacity.combined(with: .move(edge: .bottom)))
                     }
@@ -254,13 +255,13 @@ struct ProcessingProgressView: View {
                     endPoint: .bottom
                 )
             )
-            .onChange(of: state.streamingChunks.count) { _, newCount in
-                guard newCount > 0 else { return }
+            .onChange(of: state.streamingChunks) { _, chunks in
+                guard !chunks.isEmpty else { return }
                 
                 // Asynchronously scroll to ensure the view has updated before scrolling
                 DispatchQueue.main.async {
                     withAnimation(.linear(duration: 0.2)) {
-                        proxy.scrollTo(newCount - 1, anchor: .bottom)
+                        proxy.scrollTo(chunks.count - 1, anchor: .bottom)
                     }
                 }
             }

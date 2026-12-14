@@ -83,6 +83,7 @@ enum AccessibilityID {
 
     // Processing
     static let processingProgress = "processingProgress"
+    static let streamingPreviewText = "streamingPreviewText"
 
     // MARK: - Recording Overlay
     static let recordingOverlay = "recordingOverlay"

@@ -32,6 +32,7 @@ private enum MockAID {
     static let summaryModelPicker = "summaryModelPicker"
 
     static let processingProgress = "processingProgress"
+    static let streamingPreviewText = "streamingPreviewText"
 
     static let speakersSection = "speakersSection"
     static let speakerTimeline = "speakerTimeline"
@@ -450,6 +451,39 @@ final class MockPipelineFlowTests: VibeScribeUITestCase {
             },
             "Clicking a timeline block should seek playback to the beginning of that merged segment. Last observed time: \(lastObservedTime)"
         )
+    }
+
+    func testMockFlow_TypedPreviewJoinsSplitWordBeforeFinal() throws {
+        let gate = URL(fileURLWithPath: mockAudioFixturePath())
+            .deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: gate) }
+
+        launchMockScenario(.noSpeakersFullFlow, extraEnvironment: [
+            "VIBESCRIBE_UI_TYPED_PREVIEW_GATE": gate.path
+        ])
+        performMockRecordingRoundTrip()
+
+        let progress = element(MockAID.processingProgress)
+        XCTAssertTrue(progress.waitForExistence(timeout: 4), "The selected recording should show transcription progress")
+        let previews = app.staticTexts.matching(identifier: MockAID.streamingPreviewText)
+
+        func assertPreview(_ expected: String) {
+            let matched = waitUntil(timeout: 8) {
+                guard previews.count == 1 else { return false }
+                let preview = previews.firstMatch
+                // macOS exposes this SwiftUI Text as AXValue; some SDKs use its label.
+                return (preview.value as? String ?? preview.label) == expected
+            }
+            if !matched {
+                XCTFail("Expected one preview row with exact text '\(expected)'. Matches: \(previews.debugDescription)")
+            }
+        }
+
+        assertPreview("Walk")
+        try "second".write(to: gate, atomically: true, encoding: .utf8)
+        assertPreview("Walker, hi")
+        try "final".write(to: gate, atomically: true, encoding: .utf8)
+        XCTAssertEqual(waitForNonEmptyTranscription(), "Walker, hello.")
     }
 
     // MARK: - Scenario Launch

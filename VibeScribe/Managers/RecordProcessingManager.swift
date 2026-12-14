@@ -402,10 +402,16 @@ final class RecordProcessingManager: ObservableObject {
     ) async {
         do {
             try await UITestMockPipeline.sleepForProcessingStep()
-            let transcriptionText = try UITestMockPipeline.transcriptionText(
-                providerRawValue: job.settings.whisperProviderRawValue,
-                model: job.settings.whisperModel
-            )
+            let transcriptionText: String
+            #if DEBUG
+            if let gate = ProcessInfo.processInfo.environment["VIBESCRIBE_UI_TYPED_PREVIEW_GATE"] {
+                transcriptionText = try await mockTypedPreview(recordID: job.recordID, gate: URL(fileURLWithPath: gate))
+            } else {
+                transcriptionText = try mockTranscriptionText(job: job)
+            }
+            #else
+            transcriptionText = try mockTranscriptionText(job: job)
+            #endif
             let trimmed = transcriptionText.trimmingCharacters(in: .whitespacesAndNewlines)
 
             if trimmed.isEmpty {
@@ -456,6 +462,38 @@ final class RecordProcessingManager: ObservableObject {
         }
     }
 
+    private func mockTranscriptionText(job: ProcessingJob) throws -> String {
+        try UITestMockPipeline.transcriptionText(
+            providerRawValue: job.settings.whisperProviderRawValue,
+            model: job.settings.whisperModel
+        )
+    }
+
+    #if DEBUG
+    private func mockTypedPreview(recordID: UUID, gate: URL) async throws -> String {
+        func waitForStage(_ stage: String) async throws {
+            let clock = ContinuousClock()
+            let deadline = clock.now + .seconds(20)
+            while clock.now < deadline {
+                if (try? String(contentsOf: gate, encoding: .utf8)) == stage { return }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            throw UITestMockPipeline.MockPipelineError.transcriptionFailed("[MOCK_PREVIEW_GATE_TIMEOUT]")
+        }
+
+        var transcript = ""
+        applyStreamingUpdate(.init(isPartial: true, text: "Walk", appendsVerbatim: true),
+                             recordID: recordID, transcript: &transcript)
+        try await waitForStage("second")
+        applyStreamingUpdate(.init(isPartial: true, text: "er, hi", appendsVerbatim: true),
+                             recordID: recordID, transcript: &transcript)
+        try await waitForStage("final")
+        applyStreamingUpdate(.init(isPartial: false, text: "Walker, hello."),
+                             recordID: recordID, transcript: &transcript)
+        return transcript
+    }
+    #endif
+
     private func attemptStreamingTranscription(job: ProcessingJob, fileURL: URL) async throws -> String {
         var accumulatedText = ""
         let settingsModel = job.settings.makeWhisperSettings()
@@ -481,11 +519,7 @@ final class RecordProcessingManager: ObservableObject {
                     },
                     receiveValue: { [weak self] update in
                         guard let self else { return }
-                        update.apply(to: &accumulatedText)
-                        let cleanText = update.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !cleanText.isEmpty {
-                            self.updateStreamingState(for: job.recordID, with: cleanText)
-                        }
+                        self.applyStreamingUpdate(update, recordID: job.recordID, transcript: &accumulatedText)
                     }
                 )
             
@@ -550,6 +584,24 @@ final class RecordProcessingManager: ObservableObject {
         }
     }
     
+    private func applyStreamingUpdate(_ update: TranscriptionUpdate, recordID: UUID, transcript: inout String) {
+        update.apply(to: &transcript)
+        if update.appendsVerbatim {
+            // Typed deltas are transport fragments, not complete words or display rows.
+            let preview = String(transcript.suffix(180)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !preview.isEmpty else { return }
+            updateState(for: recordID) { state in
+                state.isStreaming = true
+                state.streamingChunks = [preview]
+            }
+        } else {
+            let cleanText = update.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanText.isEmpty {
+                updateStreamingState(for: recordID, with: cleanText)
+            }
+        }
+    }
+
     private func updateStreamingState(for recordID: UUID, with cleanText: String) {
         updateState(for: recordID) { state in
             state.isStreaming = true
