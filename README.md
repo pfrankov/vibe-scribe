@@ -19,8 +19,6 @@ Transcription can run on your Mac. For a fully local workflow, also configure a 
 
 ## Quick Start
 
-The processing safeguards described below are new since 1.4.0. Until a newer release is available, build the current source to use them.
-
 Requires macOS 26 or later. Configure a summary model and endpoint in Settings before recording if you want automatic summaries. The default FluidAudio transcription provider downloads its models on first use.
 
 ### Record a meeting
@@ -51,7 +49,7 @@ _Note: You can change the summarization prompt in Settings (Cmd + ,)._
 4. Drag VibeScribe to your Applications folder.
 
 ### First Launch
-The 1.4.0 release uses ad-hoc signing and is not notarized. If macOS blocks the app, see [Apple's guidance for opening apps safely](https://support.apple.com/en-us/102445).
+The macOS build uses ad-hoc signing and is not notarized. If macOS blocks the app, see [Apple's guidance for opening apps safely](https://support.apple.com/en-us/102445).
 
 The app requests microphone access on launch. Capturing system audio requests the corresponding permission when recording starts. The optional Native provider also requires Speech Recognition authorization.
 
@@ -71,6 +69,8 @@ After running WhisperServer:
 1. Open VibeScribe Settings and select the **WhisperServer** provider.
 2. This provider uses `http://localhost:12017/v1/` without an API key.
 3. Select a model served by WhisperServer, such as `parakeet-tdt-0.6b-v3`.
+
+With WhisperServer 3.x, models that send intermediate text show a preview while the saved audio file is processed. Models that return only a final result do not show intermediate text.
 
 ### Option 2: OpenAI Whisper API
 If you have an OpenAI API key:
